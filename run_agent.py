@@ -671,11 +671,17 @@ class AIAgent:
         except Exception:
             pass
 
-        # GPT-5.x models require the Responses API path — they are rejected
-        # on /v1/chat/completions by both OpenAI and OpenRouter.  Also
-        # auto-upgrade for direct OpenAI URLs (api.openai.com) since all
-        # newer tool-calling models prefer Responses there.
-        if self.api_mode == "chat_completions" and (
+        # GPT-5.x models require the Responses API path on direct OpenAI-style
+        # transports — they are rejected on /v1/chat/completions by both OpenAI
+        # and OpenRouter.  ACP-backed transports are different: the ACP shim only
+        # exposes chat.completions today and is responsible for routing model
+        # selection to the underlying agent runtime.  Do not auto-upgrade ACP
+        # sessions into Responses mode just because the model name looks GPT-5-ish.
+        is_copilot_acp_transport = (
+            self.provider == "copilot-acp"
+            or str(self.base_url or "").startswith("acp://copilot")
+        )
+        if self.api_mode == "chat_completions" and not is_copilot_acp_transport and (
             self._is_direct_openai_url()
             or self._model_requires_responses_api(self.model)
         ):

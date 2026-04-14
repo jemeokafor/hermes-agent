@@ -902,6 +902,96 @@ class TestDelegationProviderIntegration(unittest.TestCase):
 
     @patch("tools.delegate_tool._load_config")
     @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_copilot_acp_credentials_reach_child_transport(self, mock_creds, mock_cfg):
+        """Copilot ACP delegation preserves provider creds plus ACP transport details."""
+        mock_cfg.return_value = {
+            "max_iterations": 45,
+            "model": "openai-codex/gpt-5.4:xhigh",
+            "provider": "copilot-acp",
+        }
+        mock_creds.return_value = {
+            "model": "openai-codex/gpt-5.4:xhigh",
+            "provider": "copilot-acp",
+            "base_url": "acp://copilot",
+            "api_key": "***",
+            "api_mode": "chat_completions",
+            "command": "pi-acp",
+            "args": [],
+        }
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done", "completed": True, "api_calls": 1
+            }
+            MockAgent.return_value = mock_child
+
+            delegate_task(goal="ACP child routing", parent_agent=parent)
+
+            _, kwargs = MockAgent.call_args
+            self.assertEqual(kwargs["model"], "openai-codex/gpt-5.4:xhigh")
+            self.assertEqual(kwargs["provider"], "copilot-acp")
+            self.assertEqual(kwargs["base_url"], "acp://copilot")
+            self.assertEqual(kwargs["api_key"], "***")
+            self.assertEqual(kwargs["api_mode"], "chat_completions")
+            self.assertEqual(kwargs["acp_command"], "pi-acp")
+            self.assertEqual(kwargs["acp_args"], [])
+
+    @patch("tools.delegate_tool._run_single_child")
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_task_level_empty_acp_args_override_is_preserved(
+        self,
+        mock_creds,
+        mock_cfg,
+        mock_build,
+        mock_run,
+    ):
+        """An explicit empty task acp_args must not fall back to parent/creds args."""
+        mock_cfg.return_value = {
+            "max_iterations": 45,
+            "model": "openai-codex/gpt-5.4:xhigh",
+            "provider": "copilot-acp",
+        }
+        mock_creds.return_value = {
+            "model": "openai-codex/gpt-5.4:xhigh",
+            "provider": "copilot-acp",
+            "base_url": "acp://copilot",
+            "api_key": "***",
+            "api_mode": "chat_completions",
+            "command": "pi-acp",
+            "args": ["--acp", "--stdio"],
+        }
+        parent = _make_mock_parent(depth=0)
+        mock_child = MagicMock()
+        mock_build.return_value = mock_child
+        mock_run.return_value = {
+            "task_index": 0,
+            "status": "completed",
+            "summary": "Done",
+            "api_calls": 1,
+            "duration_seconds": 1.0,
+        }
+
+        delegate_task(
+            tasks=[
+                {
+                    "goal": "Use explicit empty ACP args",
+                    "acp_command": "pi-acp",
+                    "acp_args": [],
+                }
+            ],
+            acp_args=["--wrong-parent-args"],
+            parent_agent=parent,
+        )
+
+        self.assertEqual(mock_build.call_args.kwargs["override_acp_command"], "pi-acp")
+        self.assertEqual(mock_build.call_args.kwargs["override_acp_args"], [])
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
     def test_model_only_no_provider_inherits_parent_credentials(self, mock_creds, mock_cfg):
         """Setting only model (no provider) changes model but keeps parent credentials."""
         mock_cfg.return_value = {
