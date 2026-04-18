@@ -43,6 +43,41 @@ def _resolve_args() -> list[str]:
     return shlex.split(raw)
 
 
+_THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh"})
+
+
+def _split_model_and_thinking(model: str | None) -> tuple[str | None, str | None]:
+    raw = str(model or "").strip()
+    if not raw:
+        return None, None
+    base = raw
+    thinking = None
+    head, sep, tail = raw.rpartition(":")
+    if sep and tail in _THINKING_LEVELS:
+        base = head.strip()
+        thinking = tail
+    return (base or None), thinking
+
+
+def _build_spawn_env(model: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("HERMES_PI_MODEL_ID", None)
+    env.pop("HERMES_PI_THINKING_LEVEL", None)
+    env.pop("HERMES_PI_REQUESTED_MODEL", None)
+
+    override_pi_command = os.getenv("HERMES_PI_ACP_PI_COMMAND", "").strip()
+    if override_pi_command:
+        env["PI_ACP_PI_COMMAND"] = override_pi_command
+
+    requested_model, requested_thinking = _split_model_and_thinking(model)
+    if requested_model:
+        env["HERMES_PI_MODEL_ID"] = requested_model
+        env["HERMES_PI_REQUESTED_MODEL"] = str(model or "")
+    if requested_thinking:
+        env["HERMES_PI_THINKING_LEVEL"] = requested_thinking
+    return env
+
+
 def _jsonrpc_error(message_id: Any, code: int, message: str) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
@@ -274,7 +309,13 @@ class CopilotACPClient:
         self._default_headers = dict(default_headers or {})
         self._acp_command = acp_command or command or _resolve_command()
         self._acp_args = list(acp_args or args or _resolve_args())
-        self._acp_cwd = str(Path(acp_cwd or os.getcwd()).resolve())
+        acp_root = (
+            acp_cwd
+            or os.getenv("TERMINAL_CWD")
+            or os.getenv("MESSAGING_CWD")
+            or os.getcwd()
+        )
+        self._acp_cwd = str(Path(acp_root).resolve())
         self.chat = _ACPChatNamespace(self)
         self.is_closed = False
         self._active_process: subprocess.Popen[str] | None = None
@@ -332,6 +373,7 @@ class CopilotACPClient:
         response_text, reasoning_text = self._run_prompt(
             prompt_text,
             timeout_seconds=_effective_timeout,
+            requested_model=model,
         )
 
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
@@ -357,7 +399,13 @@ class CopilotACPClient:
             model=model or "copilot-acp",
         )
 
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float) -> tuple[str, str]:
+    def _run_prompt(
+        self,
+        prompt_text: str,
+        *,
+        timeout_seconds: float,
+        requested_model: str | None = None,
+    ) -> tuple[str, str]:
         try:
             proc = subprocess.Popen(
                 [self._acp_command] + self._acp_args,
@@ -367,6 +415,7 @@ class CopilotACPClient:
                 text=True,
                 bufsize=1,
                 cwd=self._acp_cwd,
+                env=_build_spawn_env(requested_model),
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -478,6 +527,24 @@ class CopilotACPClient:
             session_id = str(session.get("sessionId") or "").strip()
             if not session_id:
                 raise RuntimeError("Copilot ACP did not return a sessionId.")
+
+            model_id, thinking_level = _split_model_and_thinking(requested_model)
+            if model_id:
+                _request(
+                    "session/set_model",
+                    {
+                        "sessionId": session_id,
+                        "modelId": model_id,
+                    },
+                )
+            if thinking_level:
+                _request(
+                    "session/set_mode",
+                    {
+                        "sessionId": session_id,
+                        "modeId": thinking_level,
+                    },
+                )
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []

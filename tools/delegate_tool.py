@@ -711,6 +711,8 @@ def delegate_task(
     children = []
     try:
         for i, t in enumerate(task_list):
+            task_acp_command = t["acp_command"] if "acp_command" in t and t["acp_command"] is not None else (acp_command if acp_command is not None else creds.get("command"))
+            task_acp_args = t["acp_args"] if "acp_args" in t and t["acp_args"] is not None else (acp_args if acp_args is not None else creds.get("args"))
             child = _build_child_agent(
                 task_index=i, goal=t["goal"], context=t.get("context"),
                 toolsets=t.get("toolsets") or toolsets, model=creds["model"],
@@ -718,8 +720,8 @@ def delegate_task(
                 override_provider=creds["provider"], override_base_url=creds["base_url"],
                 override_api_key=creds["api_key"],
                 override_api_mode=creds["api_mode"],
-                override_acp_command=t.get("acp_command") or acp_command,
-                override_acp_args=t.get("acp_args") or acp_args,
+                override_acp_command=task_acp_command,
+                override_acp_args=task_acp_args,
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names

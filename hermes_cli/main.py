@@ -3318,19 +3318,32 @@ def _build_web_ui(web_dir: Path, *, fatal: bool = False) -> bool:
             print("Install Node.js, then run:  cd web && npm install && npm run build")
         return not fatal
     print("→ Building web UI...")
-    r1 = subprocess.run([npm, "install", "--silent"], cwd=web_dir, capture_output=True)
+    npm_env = {
+        **os.environ,
+        # Some hosts run Hermes with NODE_ENV=production, which causes plain
+        # `npm install` to omit devDependencies. The web UI build requires
+        # TypeScript/Vite tooling from devDependencies, so force a full install.
+        "NODE_ENV": "development",
+        "NPM_CONFIG_PRODUCTION": "false",
+    }
+    r1 = subprocess.run(
+        [npm, "install", "--include=dev", "--silent"],
+        cwd=web_dir,
+        capture_output=True,
+        env=npm_env,
+    )
     if r1.returncode != 0:
         print(f"  {'✗' if fatal else '⚠'} Web UI npm install failed"
               + ("" if fatal else " (hermes web will not be available)"))
         if fatal:
-            print("  Run manually:  cd web && npm install && npm run build")
+            print("  Run manually:  cd web && npm install --include=dev && npm run build")
         return False
-    r2 = subprocess.run([npm, "run", "build"], cwd=web_dir, capture_output=True)
+    r2 = subprocess.run([npm, "run", "build"], cwd=web_dir, capture_output=True, env=npm_env)
     if r2.returncode != 0:
         print(f"  {'✗' if fatal else '⚠'} Web UI build failed"
               + ("" if fatal else " (hermes web will not be available)"))
         if fatal:
-            print("  Run manually:  cd web && npm install && npm run build")
+            print("  Run manually:  cd web && npm install --include=dev && npm run build")
         return False
     print("  ✓ Web UI built")
     return True

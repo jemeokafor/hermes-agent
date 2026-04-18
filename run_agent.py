@@ -9010,17 +9010,11 @@ class AIAgent:
                     if env_var_enabled("HERMES_DUMP_REQUESTS"):
                         self._dump_api_request_debug(api_kwargs, reason="preflight")
 
-                    # Always prefer the streaming path — even without stream
-                    # consumers.  Streaming gives us fine-grained health
-                    # checking (90s stale-stream detection, 60s read timeout)
-                    # that the non-streaming path lacks.  Without this,
-                    # subagents and other quiet-mode callers can hang
-                    # indefinitely when the provider keeps the connection
-                    # alive with SSE pings but never delivers a response.
-                    # The streaming path is a no-op for callbacks when no
-                    # consumers are registered, and falls back to non-
-                    # streaming automatically if the provider doesn't
-                    # support it.
+                    # Prefer the streaming path for most providers — even
+                    # without stream consumers — because it gives us better
+                    # liveness checks. ACP-backed transports are the exception:
+                    # the Copilot/Pi ACP client returns a normal response
+                    # object, not an iterable streaming transport.
                     def _stop_spinner():
                         nonlocal thinking_spinner
                         if thinking_spinner:
@@ -9030,10 +9024,15 @@ class AIAgent:
                             self.thinking_callback("")
 
                     _use_streaming = True
+                    _is_acp_transport = (
+                        self.provider == "copilot-acp"
+                        or str(self.base_url or "").lower().startswith("acp://copilot")
+                        or str(self.base_url or "").lower().startswith("acp+tcp://")
+                    )
                     # Provider signaled "stream not supported" on a previous
                     # attempt — switch to non-streaming for the rest of this
                     # session instead of re-failing every retry.
-                    if getattr(self, "_disable_streaming", False):
+                    if getattr(self, "_disable_streaming", False) or _is_acp_transport:
                         _use_streaming = False
                     elif not self._has_stream_consumers():
                         # No display/TTS consumer. Still prefer streaming for
