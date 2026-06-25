@@ -1175,6 +1175,50 @@ class TelegramAdapter(BasePlatformAdapter):
         )
         return reply_to_id, thread_kwargs
 
+    def _log_outbound_delivery(
+        self,
+        *,
+        operation: str,
+        phase: str,
+        chat_id: str,
+        total_chunks: int,
+        chunk_index: int,
+        message_id: Optional[str],
+        ok: bool,
+        reply_to_id: Optional[int] = None,
+        requested_thread_id: Optional[int] = None,
+        effective_thread_id: Optional[int] = None,
+        parse_mode: Optional[str] = None,
+        plain_fallback: bool = False,
+        error: Optional[Any] = None,
+    ) -> None:
+        """Emit a structured outbound Telegram delivery trace.
+
+        Gateway-level "Sending response" logs tell us intent; this records what
+        Telegram delivery actually did per visible message chunk so oversized
+        split regressions can be verified after the fact from gateway.log.
+        """
+        log_fn = logger.info if ok else logger.warning
+        log_fn(
+            "[%s] telegram_outbound_delivery op=%s phase=%s ok=%s chunk=%d/%d "
+            "message_id=%s chat_id=%s reply_to=%s requested_thread_id=%s "
+            "effective_thread_id=%s parse_mode=%s plain_fallback=%s error=%s",
+            self.name,
+            operation,
+            phase,
+            ok,
+            chunk_index,
+            total_chunks,
+            message_id if message_id is not None else "-",
+            chat_id,
+            reply_to_id if reply_to_id is not None else "-",
+            requested_thread_id if requested_thread_id is not None else "-",
+            effective_thread_id if effective_thread_id is not None else "-",
+            parse_mode or "plain",
+            plain_fallback,
+            error if error is not None else "-",
+        )
+
     async def _try_send_rich(
         self,
         chat_id: str,
@@ -1245,6 +1289,20 @@ class TelegramAdapter(BasePlatformAdapter):
                 "[%s] sendRichMessage transient failure (no legacy resend): %s",
                 self.name, exc,
             )
+            self._log_outbound_delivery(
+                operation="rich_send",
+                phase="send",
+                chat_id=chat_id,
+                total_chunks=1,
+                chunk_index=1,
+                message_id=None,
+                ok=False,
+                reply_to_id=reply_to_id,
+                requested_thread_id=thread_kwargs.get("message_thread_id"),
+                effective_thread_id=thread_kwargs.get("message_thread_id"),
+                parse_mode="rich",
+                error=str(exc),
+            )
             return SendResult(
                 success=False,
                 error=str(exc),
@@ -1266,6 +1324,19 @@ class TelegramAdapter(BasePlatformAdapter):
                 rich_sent_store.record(str(chat_id), str(message_id), content)
             except Exception:
                 pass
+        self._log_outbound_delivery(
+            operation="rich_send",
+            phase="send",
+            chat_id=chat_id,
+            total_chunks=1,
+            chunk_index=1,
+            message_id=str(message_id) if message_id is not None else None,
+            ok=True,
+            reply_to_id=reply_to_id,
+            requested_thread_id=thread_kwargs.get("message_thread_id"),
+            effective_thread_id=thread_kwargs.get("message_thread_id"),
+            parse_mode="rich",
+        )
         return SendResult(
             success=True,
             message_id=str(message_id) if message_id is not None else None,
@@ -1329,11 +1400,32 @@ class TelegramAdapter(BasePlatformAdapter):
                 "[%s] rich editMessageText transient failure (no legacy resend): %s",
                 self.name, exc,
             )
+            self._log_outbound_delivery(
+                operation="rich_edit",
+                phase="edit",
+                chat_id=chat_id,
+                total_chunks=1,
+                chunk_index=1,
+                message_id=message_id,
+                ok=False,
+                parse_mode="rich",
+                error=str(exc),
+            )
             return SendResult(
                 success=False,
                 error=str(exc),
                 retryable=(is_connect_timeout or not is_timeout),
             )
+        self._log_outbound_delivery(
+            operation="rich_edit",
+            phase="edit",
+            chat_id=chat_id,
+            total_chunks=1,
+            chunk_index=1,
+            message_id=message_id,
+            ok=True,
+            parse_mode="rich",
+        )
         return SendResult(success=True, message_id=message_id)
 
     def _should_attempt_rich_draft(self, content: str) -> bool:
@@ -2430,7 +2522,8 @@ class TelegramAdapter(BasePlatformAdapter):
                     re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", chunk)
                     for chunk in chunks
                 ]
-            
+            total_chunks = len(chunks)
+
             message_ids = []
             thread_id = self._metadata_thread_id(metadata)
             requested_thread_id = self._message_thread_id_for_send(thread_id)
@@ -2452,185 +2545,226 @@ class TelegramAdapter(BasePlatformAdapter):
                 _TimedOut = None  # type: ignore[assignment,misc]
 
             for i, chunk in enumerate(chunks):
-                retried_thread_not_found = False
-                metadata_reply_to = self._metadata_reply_to_message_id(metadata)
-                private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
-                # reply_to_mode="off" on the existing telegram_dm_topic_reply_fallback path
-                # is an explicit user opt-in to "message_thread_id alone is enough" (PR #23994
-                # / commit 21a15b671). Honor it — don't fail loud just because the anchor was
-                # suppressed by config. The new fail-loud contract only applies when the caller
-                # didn't ask for the anchor to be dropped.
-                dm_topic_reply_to_off = (
-                    private_dm_topic_send
-                    and self._reply_to_mode == "off"
-                    and bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
-                )
-                reply_to_source = reply_to or (
-                    str(metadata_reply_to) if private_dm_topic_send and metadata_reply_to is not None else None
-                )
-                if private_dm_topic_send:
-                    should_thread = (
-                        reply_to_source is not None
-                        and self._reply_to_mode != "off"
+                delivered_parse_mode = None
+                delivered_plain_fallback = False
+                reply_to_id = None
+                effective_thread_id = None
+                try:
+                    retried_thread_not_found = False
+                    metadata_reply_to = self._metadata_reply_to_message_id(metadata)
+                    private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
+                    # reply_to_mode="off" on the existing telegram_dm_topic_reply_fallback path
+                    # is an explicit user opt-in to "message_thread_id alone is enough" (PR #23994
+                    # / commit 21a15b671). Honor it — don't fail loud just because the anchor was
+                    # suppressed by config. The new fail-loud contract only applies when the caller
+                    # didn't ask for the anchor to be dropped.
+                    dm_topic_reply_to_off = (
+                        private_dm_topic_send
+                        and self._reply_to_mode == "off"
+                        and bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
                     )
-                else:
-                    should_thread = self._should_thread_reply(reply_to_source, i)
-                reply_to_id = int(reply_to_source) if should_thread and reply_to_source else None
-                if private_dm_topic_send and reply_to_id is None and not dm_topic_reply_to_off:
-                    return SendResult(
-                        success=False,
-                        error=self._dm_topic_missing_anchor_error(),
-                        retryable=False,
+                    reply_to_source = reply_to or (
+                        str(metadata_reply_to) if private_dm_topic_send and metadata_reply_to is not None else None
                     )
-                thread_kwargs = self._thread_kwargs_for_send(
-                    chat_id,
-                    thread_id,
-                    metadata,
-                    reply_to_message_id=reply_to_id,
-                    reply_to_mode=self._reply_to_mode,
-                )
-                if used_thread_fallback and thread_kwargs.get("message_thread_id") is not None:
-                    thread_kwargs = dict(thread_kwargs)
-                    thread_kwargs["message_thread_id"] = None
-                effective_thread_id = thread_kwargs.get("message_thread_id")
+                    if private_dm_topic_send:
+                        should_thread = (
+                            reply_to_source is not None
+                            and self._reply_to_mode != "off"
+                        )
+                    else:
+                        should_thread = self._should_thread_reply(reply_to_source, i)
+                    reply_to_id = int(reply_to_source) if should_thread and reply_to_source else None
+                    if private_dm_topic_send and reply_to_id is None and not dm_topic_reply_to_off:
+                        return SendResult(
+                            success=False,
+                            error=self._dm_topic_missing_anchor_error(),
+                            retryable=False,
+                        )
+                    thread_kwargs = self._thread_kwargs_for_send(
+                        chat_id,
+                        thread_id,
+                        metadata,
+                        reply_to_message_id=reply_to_id,
+                        reply_to_mode=self._reply_to_mode,
+                    )
+                    if used_thread_fallback and thread_kwargs.get("message_thread_id") is not None:
+                        thread_kwargs = dict(thread_kwargs)
+                        thread_kwargs["message_thread_id"] = None
+                    effective_thread_id = thread_kwargs.get("message_thread_id")
 
-                msg = None
-                for _send_attempt in range(3):
-                    try:
-                        # Try Markdown first, fall back to plain text if it fails
+                    msg = None
+                    for _send_attempt in range(3):
                         try:
-                            msg = await self._bot.send_message(
-                                chat_id=int(chat_id),
-                                text=chunk,
-                                parse_mode=ParseMode.MARKDOWN_V2,
-                                reply_to_message_id=reply_to_id,
-                                **thread_kwargs,
-                                **self._link_preview_kwargs(),
-                                **self._notification_kwargs(metadata),
-                            )
-                        except Exception as md_error:
-                            # Markdown parsing failed, try plain text
-                            if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
-                                logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
-                                plain_chunk = _strip_mdv2(chunk)
+                            # Try Markdown first, fall back to plain text if it fails
+                            try:
                                 msg = await self._bot.send_message(
                                     chat_id=int(chat_id),
-                                    text=plain_chunk,
-                                    parse_mode=None,
+                                    text=chunk,
+                                    parse_mode=getattr(ParseMode, "MARKDOWN_V2", None),
                                     reply_to_message_id=reply_to_id,
                                     **thread_kwargs,
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
                                 )
-                            else:
-                                raise
-                        break  # success
-                    except _NetErr as send_err:
-                        # BadRequest is a subclass of NetworkError in
-                        # python-telegram-bot but represents permanent errors
-                        # (not transient network issues). Detect and handle
-                        # specific cases instead of blindly retrying.
-                        if _BadReq and isinstance(send_err, _BadReq):
-                            if self._is_thread_not_found_error(send_err) and effective_thread_id is not None:
-                                if private_dm_topic_send or (metadata and metadata.get("telegram_dm_topic_created_for_send")):
-                                    return SendResult(
-                                        success=False,
-                                        error=str(send_err),
-                                        retryable=False,
+                                delivered_parse_mode = "MarkdownV2"
+                                delivered_plain_fallback = False
+                            except Exception as md_error:
+                                # Markdown parsing failed, try plain text
+                                if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
+                                    logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
+                                    plain_chunk = _strip_mdv2(chunk)
+                                    msg = await self._bot.send_message(
+                                        chat_id=int(chat_id),
+                                        text=plain_chunk,
+                                        parse_mode=None,
+                                        reply_to_message_id=reply_to_id,
+                                        **thread_kwargs,
+                                        **self._link_preview_kwargs(),
+                                        **self._notification_kwargs(metadata),
                                     )
-                                # Telegram has been observed to return a
-                                # one-off "thread not found" that recovers on
-                                # an immediate retry (transient flake — see
-                                # test_send_retries_transient_thread_not_found_before_fallback).
-                                # Try the same thread_id once without sleeping
-                                # before falling back to a plain send.
-                                if not retried_thread_not_found:
-                                    retried_thread_not_found = True
+                                    delivered_parse_mode = None
+                                    delivered_plain_fallback = True
+                                else:
+                                    raise
+                            break  # success
+                        except _NetErr as send_err:
+                            # BadRequest is a subclass of NetworkError in
+                            # python-telegram-bot but represents permanent errors
+                            # (not transient network issues). Detect and handle
+                            # specific cases instead of blindly retrying.
+                            if _BadReq and isinstance(send_err, _BadReq):
+                                if self._is_thread_not_found_error(send_err) and effective_thread_id is not None:
+                                    if private_dm_topic_send or (metadata and metadata.get("telegram_dm_topic_created_for_send")):
+                                        return SendResult(
+                                            success=False,
+                                            error=str(send_err),
+                                            retryable=False,
+                                        )
+                                    # Telegram has been observed to return a
+                                    # one-off "thread not found" that recovers on
+                                    # an immediate retry (transient flake — see
+                                    # test_send_retries_transient_thread_not_found_before_fallback).
+                                    # Try the same thread_id once without sleeping
+                                    # before falling back to a plain send.
+                                    if not retried_thread_not_found:
+                                        retried_thread_not_found = True
+                                        logger.warning(
+                                            "[%s] Thread %s not found, retrying once with same thread_id",
+                                            self.name, effective_thread_id,
+                                        )
+                                        continue
+                                    # Second failure: the thread is genuinely gone.
+                                    # Retry without ``message_thread_id`` so the
+                                    # message still reaches the chat.
                                     logger.warning(
-                                        "[%s] Thread %s not found, retrying once with same thread_id",
+                                        "[%s] Thread %s not found, retrying without message_thread_id",
                                         self.name, effective_thread_id,
                                     )
-                                    continue
-                                # Second failure: the thread is genuinely gone.
-                                # Retry without ``message_thread_id`` so the
-                                # message still reaches the chat.
-                                logger.warning(
-                                    "[%s] Thread %s not found, retrying without message_thread_id",
-                                    self.name, effective_thread_id,
-                                )
-                                used_thread_fallback = True
-                                effective_thread_id = None
-                                thread_kwargs = {"message_thread_id": None}
-                                continue
-                            err_lower = str(send_err).lower()
-                            if "message to be replied not found" in err_lower and reply_to_id is not None:
-                                if private_dm_topic_send:
-                                    return SendResult(
-                                        success=False,
-                                        error=str(send_err),
-                                        retryable=False,
-                                    )
-                                # Original message was deleted before we
-                                # could reply. For private-topic fallback
-                                # sends, message_thread_id is only valid with
-                                # the reply anchor, so drop both together.
-                                logger.warning(
-                                    "[%s] Reply target deleted, retrying without reply_to: %s",
-                                    self.name, send_err,
-                                )
-                                reply_to_id = None
-                                if metadata and metadata.get("telegram_dm_topic_reply_fallback"):
-                                    thread_kwargs = {}
+                                    used_thread_fallback = True
                                     effective_thread_id = None
-                                else:
-                                    thread_kwargs = self._thread_kwargs_for_send(
-                                        chat_id,
-                                        thread_id,
-                                        metadata,
-                                        reply_to_message_id=reply_to_id,
-                                        reply_to_mode=self._reply_to_mode,
+                                    thread_kwargs = {"message_thread_id": None}
+                                    continue
+                                err_lower = str(send_err).lower()
+                                if "message to be replied not found" in err_lower and reply_to_id is not None:
+                                    if private_dm_topic_send:
+                                        return SendResult(
+                                            success=False,
+                                            error=str(send_err),
+                                            retryable=False,
+                                        )
+                                    # Original message was deleted before we
+                                    # could reply. For private-topic fallback
+                                    # sends, message_thread_id is only valid with
+                                    # the reply anchor, so drop both together.
+                                    logger.warning(
+                                        "[%s] Reply target deleted, retrying without reply_to: %s",
+                                        self.name, send_err,
                                     )
-                                    effective_thread_id = thread_kwargs.get("message_thread_id")
-                                continue
-                            # Other BadRequest errors are permanent — don't retry
-                            raise
-                        # TimedOut is also a subclass of NetworkError. A
-                        # generic timeout may have reached Telegram, so don't
-                        # retry; a wrapped ConnectTimeout means no connection
-                        # was established, so retrying is safe. A pool timeout
-                        # (httpx pool exhausted) is explicitly "not sent to
-                        # Telegram" -- retrying through the loop is safe and
-                        # prevents silent drops when the pool frees up.
-                        if (
-                            _TimedOut
-                            and isinstance(send_err, _TimedOut)
-                            and not self._looks_like_connect_timeout(send_err)
-                            and not self._looks_like_pool_timeout(send_err)
-                        ):
-                            raise
-                        if _send_attempt < 2:
-                            wait = 2 ** _send_attempt
-                            logger.warning("[%s] Network error on send (attempt %d/3), retrying in %ds: %s",
-                                           self.name, _send_attempt + 1, wait, send_err)
-                            await asyncio.sleep(wait)
-                        else:
-                            raise
-                    except Exception as send_err:
-                        retry_after = getattr(send_err, "retry_after", None)
-                        if retry_after is not None or "retry after" in str(send_err).lower():
+                                    reply_to_id = None
+                                    if metadata and metadata.get("telegram_dm_topic_reply_fallback"):
+                                        thread_kwargs = {}
+                                        effective_thread_id = None
+                                    else:
+                                        thread_kwargs = self._thread_kwargs_for_send(
+                                            chat_id,
+                                            thread_id,
+                                            metadata,
+                                            reply_to_message_id=reply_to_id,
+                                            reply_to_mode=self._reply_to_mode,
+                                        )
+                                        effective_thread_id = thread_kwargs.get("message_thread_id")
+                                    continue
+                                # Other BadRequest errors are permanent — don't retry
+                                raise
+                            # TimedOut is also a subclass of NetworkError. A
+                            # generic timeout may have reached Telegram, so don't
+                            # retry; a wrapped ConnectTimeout means no connection
+                            # was established, so retrying is safe. A pool timeout
+                            # (httpx pool exhausted) is explicitly "not sent to
+                            # Telegram" -- retrying through the loop is safe and
+                            # prevents silent drops when the pool frees up.
+                            if (
+                                _TimedOut
+                                and isinstance(send_err, _TimedOut)
+                                and not self._looks_like_connect_timeout(send_err)
+                                and not self._looks_like_pool_timeout(send_err)
+                            ):
+                                raise
                             if _send_attempt < 2:
-                                wait = float(retry_after) if retry_after is not None else 1.0
-                                logger.warning(
-                                    "[%s] Telegram flood control on send (attempt %d/3), retrying in %.1fs: %s",
-                                    self.name,
-                                    _send_attempt + 1,
-                                    wait,
-                                    send_err,
-                                )
+                                wait = 2 ** _send_attempt
+                                logger.warning("[%s] Network error on send (attempt %d/3), retrying in %ds: %s",
+                                               self.name, _send_attempt + 1, wait, send_err)
                                 await asyncio.sleep(wait)
-                                continue
-                        raise
-                message_ids.append(str(msg.message_id))
+                            else:
+                                raise
+                        except Exception as send_err:
+                            retry_after = getattr(send_err, "retry_after", None)
+                            if retry_after is not None or "retry after" in str(send_err).lower():
+                                if _send_attempt < 2:
+                                    wait = float(retry_after) if retry_after is not None else 1.0
+                                    logger.warning(
+                                        "[%s] Telegram flood control on send (attempt %d/3), retrying in %.1fs: %s",
+                                        self.name,
+                                        _send_attempt + 1,
+                                        wait,
+                                        send_err,
+                                    )
+                                    await asyncio.sleep(wait)
+                                    continue
+                            raise
+                    current_message_id = str(getattr(msg, "message_id", ""))
+                    message_ids.append(current_message_id)
+                    self._log_outbound_delivery(
+                        operation="send",
+                        phase="chunk",
+                        chat_id=chat_id,
+                        total_chunks=total_chunks,
+                        chunk_index=i + 1,
+                        message_id=current_message_id,
+                        ok=True,
+                        reply_to_id=reply_to_id,
+                        requested_thread_id=requested_thread_id,
+                        effective_thread_id=effective_thread_id,
+                        parse_mode=delivered_parse_mode,
+                        plain_fallback=delivered_plain_fallback,
+                    )
+                except Exception as chunk_err:
+                    self._log_outbound_delivery(
+                        operation="send",
+                        phase="chunk",
+                        chat_id=chat_id,
+                        total_chunks=total_chunks,
+                        chunk_index=i + 1,
+                        message_id=None,
+                        ok=False,
+                        reply_to_id=reply_to_id,
+                        requested_thread_id=requested_thread_id,
+                        effective_thread_id=effective_thread_id,
+                        parse_mode=delivered_parse_mode,
+                        plain_fallback=delivered_plain_fallback,
+                        error=str(chunk_err),
+                    )
+                    raise
 
             # Re-trigger typing indicator after sending a message.
             # Telegram clears the typing state when a new message is delivered,
@@ -2646,6 +2780,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 success=True,
                 message_id=message_ids[0] if message_ids else None,
                 raw_response={
+                    "chunk_count": total_chunks,
                     "message_ids": message_ids,
                     "requested_thread_id": requested_thread_id,
                     "thread_fallback": used_thread_fallback,
@@ -2894,9 +3029,12 @@ class TelegramAdapter(BasePlatformAdapter):
             # Defensive: shouldn't happen given the caller's pre-flight, but
             # if truncate_message returned a single chunk just edit normally.
             chunks = [content]
+        total_chunks = len(chunks)
 
         # Step 1 — edit the existing message with the first chunk.
         first_chunk = chunks[0]
+        first_chunk_parse_mode = "MarkdownV2" if finalize else None
+        first_chunk_plain_fallback = False
         try:
             if finalize:
                 # Use format_message + parse_mode for the final chunk;
@@ -2907,7 +3045,7 @@ class TelegramAdapter(BasePlatformAdapter):
                         chat_id=int(chat_id),
                         message_id=int(message_id),
                         text=formatted,
-                        parse_mode=ParseMode.MARKDOWN_V2,
+                        parse_mode=getattr(ParseMode, "MARKDOWN_V2", None),
                     )
                 except Exception as fmt_err:
                     if "not modified" not in str(fmt_err).lower():
@@ -2921,6 +3059,8 @@ class TelegramAdapter(BasePlatformAdapter):
                             message_id=int(message_id),
                             text=_strip_mdv2(first_chunk),
                         )
+                        first_chunk_parse_mode = None
+                        first_chunk_plain_fallback = True
             else:
                 await self._bot.edit_message_text(
                     chat_id=int(chat_id),
@@ -2938,7 +3078,30 @@ class TelegramAdapter(BasePlatformAdapter):
                     "[%s] Overflow split: first-chunk edit failed: %s",
                     self.name, e, exc_info=True,
                 )
+                self._log_outbound_delivery(
+                    operation="edit_overflow",
+                    phase="edit",
+                    chat_id=chat_id,
+                    total_chunks=total_chunks,
+                    chunk_index=1,
+                    message_id=message_id,
+                    ok=False,
+                    parse_mode=first_chunk_parse_mode,
+                    plain_fallback=first_chunk_plain_fallback,
+                    error=str(e),
+                )
                 return SendResult(success=False, error=str(e))
+        self._log_outbound_delivery(
+            operation="edit_overflow",
+            phase="edit",
+            chat_id=chat_id,
+            total_chunks=total_chunks,
+            chunk_index=1,
+            message_id=message_id,
+            ok=True,
+            parse_mode=first_chunk_parse_mode,
+            plain_fallback=first_chunk_plain_fallback,
+        )
 
         # Step 2 — send each remaining chunk as a continuation message,
         # threaded as a reply to the previous so the user sees them as a
@@ -2959,8 +3122,15 @@ class TelegramAdapter(BasePlatformAdapter):
                 metadata,
                 reply_to_message_id=reply_to_id,
             )
+            delivery_thread_id = thread_kwargs.get("message_thread_id")
+            delivery_reply_to_id = reply_to_id
+            continuation_parse_mode = None
+            continuation_plain_fallback = False
+            chunk_index = len(delivered_chunks) + 1
             for use_markdown in (True, False) if finalize else (False,):
                 try:
+                    continuation_parse_mode = "MarkdownV2" if use_markdown else None
+                    continuation_plain_fallback = bool(finalize and not use_markdown)
                     if use_markdown:
                         text = self.format_message(chunk)
                     else:
@@ -2972,7 +3142,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     sent_msg = await self._bot.send_message(
                         chat_id=int(chat_id),
                         text=text,
-                        parse_mode=ParseMode.MARKDOWN_V2 if use_markdown else None,
+                        parse_mode=getattr(ParseMode, "MARKDOWN_V2", None) if use_markdown else None,
                         reply_to_message_id=reply_to_id,
                         **thread_kwargs,
                         **self._link_preview_kwargs(),
@@ -2999,6 +3169,10 @@ class TelegramAdapter(BasePlatformAdapter):
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
                             )
+                            delivery_thread_id = retry_thread_kwargs.get("message_thread_id")
+                            delivery_reply_to_id = None
+                            continuation_parse_mode = None
+                            continuation_plain_fallback = bool(finalize)
                             break
                         except Exception as _retry_err:
                             logger.warning(
@@ -3023,6 +3197,21 @@ class TelegramAdapter(BasePlatformAdapter):
                 # as final delivery on got_done, which would suppress fallback
                 # delivery and leave the Telegram topic clipped after the last
                 # delivered chunk.
+                self._log_outbound_delivery(
+                    operation="edit_overflow",
+                    phase="continuation",
+                    chat_id=chat_id,
+                    total_chunks=total_chunks,
+                    chunk_index=chunk_index,
+                    message_id=None,
+                    ok=False,
+                    reply_to_id=delivery_reply_to_id,
+                    requested_thread_id=self._message_thread_id_for_send(thread_id),
+                    effective_thread_id=delivery_thread_id,
+                    parse_mode=continuation_parse_mode,
+                    plain_fallback=continuation_plain_fallback,
+                    error="overflow_continuation_failed",
+                )
                 logger.warning(
                     "[%s] Overflow split: stopped at %d/%d chunks delivered",
                     self.name, 1 + len(continuation_ids), len(chunks),
@@ -3047,6 +3236,20 @@ class TelegramAdapter(BasePlatformAdapter):
                     continuation_message_ids=tuple(continuation_ids),
                 )
             new_id = str(getattr(sent_msg, "message_id", "")) or prev_id
+            self._log_outbound_delivery(
+                operation="edit_overflow",
+                phase="continuation",
+                chat_id=chat_id,
+                total_chunks=total_chunks,
+                chunk_index=chunk_index,
+                message_id=new_id,
+                ok=True,
+                reply_to_id=delivery_reply_to_id,
+                requested_thread_id=self._message_thread_id_for_send(thread_id),
+                effective_thread_id=delivery_thread_id,
+                parse_mode=continuation_parse_mode,
+                plain_fallback=continuation_plain_fallback,
+            )
             continuation_ids.append(new_id)
             delivered_chunks.append(chunk)
             prev_id = new_id
